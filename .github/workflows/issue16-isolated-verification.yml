@@ -1,0 +1,154 @@
+name: Issue 16 isolated verification
+
+on:
+  push:
+    branches: ['verify/issue-16-final-hosted-4ad287c']
+
+permissions:
+  contents: read
+
+jobs:
+  verify:
+    if: github.repository == 'KE2702/quant-framework'
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [windows-latest, ubuntu-latest]
+    env:
+      PYTHONUTF8: '1'
+      PYTHONDONTWRITEBYTECODE: '1'
+      ELECTRON_SKIP_BINARY_DOWNLOAD: '1'
+      OPENBLAS_NUM_THREADS: '1'
+      OMP_NUM_THREADS: '1'
+      MKL_NUM_THREADS: '1'
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+          architecture: x64
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22.23.4'
+          architecture: x64
+      - name: Record source and install declared dependencies
+        shell: bash
+        run: |
+          set -euo pipefail
+          git log -2 --format='%H %s'
+          test "$(git rev-parse HEAD^)" = 4ad287c0c10654f92b98a5abd11ef403e6471403
+          test "$(git rev-parse 'HEAD^1^{tree}')" = b81c28fdc34c22a781f6917f8436115f459571a3
+          git diff --exit-code HEAD^ HEAD -- . ':!.github/workflows/issue16-isolated-verification.yml' ':!.github/issue16-test-guards/sitecustomize.py' ':!.github/issue16-test-guards/loopback.cjs'
+          python --version
+          node --version
+          python -c "import platform; assert platform.machine().lower() in ('x86_64', 'amd64'), platform.machine()"
+          node -e "if (process.arch !== 'x64') throw Error(process.arch)"
+          python -m pip install -e '.[dev,app]'
+          python -c "import pyarrow.dataset, pyarrow.parquet, pyarrow; print(pyarrow.__version__)"
+          npm --prefix apps/desktop ci --no-fund --no-audit
+          python scripts/build_conexus_runtime.py
+      - name: Prepare disposable runtime and test traffic guards
+        id: guards
+        shell: python
+        run: |
+          import json, os, pathlib, shutil, sys
+          root = pathlib.Path(os.environ["RUNNER_TEMP"])
+          installation = root / "issue16-disposable"
+          guards = pathlib.Path(".github/issue16-test-guards")
+          target = root / "issue16-test-guards"
+          shutil.copytree(guards, target)
+          values = {
+              "TMP": str(root), "TEMP": str(root), "TMPDIR": str(root),
+              "ALPHALAB_RUNTIME_DIR": str(installation / "runtime"),
+              "ALPHALAB_APP_DATA_DIR": str(installation / "app"),
+              "ALPHALAB_CACHE_DIR": str(installation / "cache"),
+              "ALPHALAB_ENV_FILE": str(installation / "absent.env"),
+              "ALPHALAB_TEST_NODE": shutil.which("node"),
+              "ALPHALAB_TEST_PYTHON": sys.executable,
+              "ALPHALAB_AUTHORITY_PYTHON": sys.executable,
+              "PYTHONPATH": str(target) + os.pathsep + str(pathlib.Path.cwd()),
+              "NODE_OPTIONS": "--require " + json.dumps((target / "loopback.cjs").as_posix()),
+          }
+          with open(os.environ["GITHUB_ENV"], "a", encoding="utf-8") as output:
+              for key, value in values.items():
+                  print(f"{key}={value}", file=output)
+      - name: Run real Conexus and RQData regressions explicitly
+        shell: bash
+        run: |
+          set -euo pipefail
+          python -m pytest -q -rs --junitxml="$RUNNER_TEMP/issue16-real.xml" \
+            tests/api/test_committed_configuration_local_agent.py \
+            tests/api/test_configuration_activation.py::test_durable_rq_jobs_capture_current_and_clearing_never_uses_environment \
+            tests/api/test_configuration_rq_execution.py::test_connection_receives_reply_when_worker_exits_just_after_poll \
+            tests/api/test_configuration_rq_execution.py::test_explicit_environment_intent_uses_only_authorized_snapshot \
+            'tests/api/test_configuration_rq_execution.py::test_worker_failures_cancel_and_timeout_are_sanitized_and_cleaned[timeout]' \
+            'tests/api/test_configuration_rq_execution.py::test_recipe_cancellation_and_timeout_clean_owned_processes[timeout]'
+          python -c "import os, pathlib, xml.etree.ElementTree as E; cases=list(E.parse(pathlib.Path(os.environ['RUNNER_TEMP'])/'issue16-real.xml').iter('testcase')); assert len(cases) == 7 and all(all(c.find(k) is None for k in ('failure','error','skipped')) for c in cases)"
+      - name: Python regression suite
+        if: always() && !cancelled() && steps.guards.outcome == 'success'
+        run: python -m pytest tests -q -rs
+      - name: Conexus regression suites
+        if: always() && !cancelled() && steps.guards.outcome == 'success'
+        run: python scripts/check_conexus_runtime.py
+      - name: Node and interactive settings tests
+        if: always() && !cancelled() && steps.guards.outcome == 'success'
+        run: npm --prefix apps/desktop test
+      - name: Static verification and desktop build
+        if: always() && !cancelled()
+        shell: bash
+        run: |
+          set -euo pipefail
+          npm --prefix apps/desktop run lint
+          npm --prefix apps/desktop run build:desktop
+          node --input-type=module - <<'JS'
+          import assert from 'node:assert/strict'
+          import { readFileSync, readdirSync } from 'node:fs'
+          const assets = 'build/web/assets'
+          const lock = JSON.parse(readFileSync('apps/desktop/package-lock.json', 'utf8'))
+          const expected = lock.packages['node_modules/dompurify'].version
+          const versions = readdirSync(assets).filter(name => name.endsWith('.js')).flatMap(name =>
+            Array.from(readFileSync(`${assets}/${name}`, 'utf8').matchAll(/@license DOMPurify (\d+\.\d+\.\d+)/g), match => match[1]))
+          assert(versions.length > 0)
+          assert(versions.every(version => version === expected), JSON.stringify(versions))
+          console.log(`Renderer DOMPurify ${expected}`)
+          JS
+          python -m ruff check alphalab apps/api tests scripts
+          python scripts/check_facade_imports.py
+          python scripts/check_repository_hygiene.py
+          python scripts/check_conexus_docs.py
+          git diff --check
+          git diff --exit-code
+      - name: Production dependency audits
+        if: always() && !cancelled()
+        shell: bash
+        run: |
+          unset NODE_OPTIONS
+          prod=0; core=0
+          npm --prefix apps/desktop audit --omit=dev --json > "$RUNNER_TEMP/issue16-audit-prod.json" || prod=$?
+          npm --prefix build/conexus audit --omit=dev --json > "$RUNNER_TEMP/issue16-audit-core.json" || core=$?
+          node -e "for(const path of process.argv.slice(1)) console.log(path.split('/').pop(),JSON.parse(require('node:fs').readFileSync(path)).metadata?.vulnerabilities)" "$RUNNER_TEMP/issue16-audit-prod.json" "$RUNNER_TEMP/issue16-audit-core.json"
+          exit "$((prod || core))"
+      - name: Full desktop audit including development dependencies
+        if: always() && !cancelled()
+        shell: bash
+        run: |
+          unset NODE_OPTIONS
+          status=0
+          npm --prefix apps/desktop audit --json > "$RUNNER_TEMP/issue16-audit-full.json" || status=$?
+          node --input-type=module - "$RUNNER_TEMP/issue16-audit-full.json" <<'JS'
+          import { readFileSync } from 'node:fs'
+          const result = JSON.parse(readFileSync(process.argv[2], 'utf8'))
+          if (!result.metadata?.vulnerabilities) throw Error('npm audit did not return a finding report')
+          console.log(JSON.stringify(result.metadata.vulnerabilities))
+          for (const [name, finding] of Object.entries(result.vulnerabilities)) {
+            if (!['high', 'critical'].includes(finding.severity)) continue
+            const advisories = finding.via.flatMap(item => typeof item === 'object' && typeof item.url === 'string' ? [item.url] : [])
+            console.log(name, finding.severity, advisories.join(' '))
+          }
+          JS
+          exit "$status"
